@@ -13,7 +13,7 @@ eval_model_on_dataset.py
 - 支持 --no-model 模式用于快速验证评估流水线（用 dataset 的 ground truth 作为预测）
 
 示例：
-  CUDA_VISIBLE_DEVICES=0,1,2,3 python eval_model_on_dataset.py --model-path /data/jiaty/models/Qwen2.5-7B/ --model-type pretrained --dataset dataset.jsonl --max-examples 100 --num-shots 5 --batch_size 8 --mode direct
+  CUDA_VISIBLE_DEVICES=0,1,2,3 python eval_model_on_dataset.py --model-path /data2/jty/models/Qwen2.5-7B-Instruct/ --model-type instr_tuned --dataset /data2/jty/RecurrentLLM/10digits.jsonl --max-examples 100 --num-shots 5 --batch-size 8 --mode direct
 
 注意：实际加载大模型可能占用大量显存/显卡资源；如想在 CPU 或小机器上试验，请先用 --no-model 或指定轻量模型。
 """
@@ -28,6 +28,8 @@ import time
 from typing import List, Dict, Iterator, Tuple, Optional
 import os
 import numpy as np
+
+# os.environ['CUDA_VISIBLE_DEVICES'] = '4,5' 
 
 import csv
 
@@ -44,105 +46,7 @@ except Exception:
     AutoTokenizer = None
     AutoModelForCausalLM = None
 
-
-def read_dataset(path: str, fmt: str = "jsonl") -> Iterator[Dict]:
-    if fmt == "jsonl":
-        with open(path, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                yield json.loads(line)
-    else:
-        # csv: expect header operands,answer
-        with open(path, newline="", encoding="utf-8") as f:
-            reader = csv.DictReader(f)
-            for r in reader:
-                # operands stored as JSON array string
-                ops = json.loads(r["operands"]) if r.get("operands") is not None else []
-                ans = int(r["answer"]) if r.get("answer") is not None else None
-                yield {"operands": ops, "answer": ans}
-
-
-def build_few_shot_prompt(samples: List[Dict], mode: str = "direct") -> str:
-    # Build few-shot prompt using plain equations per line.
-    # We produce a Q/A style few-shot prompt. Examples:
-    # direct:
-    # Question: 1+2+3=?
-    # Answer: 6
-    # ...
-    # Question: {ops}=?
-    # Answer:
-    # cot:
-    # Question: 1+2+3=?
-    # Answer: 1+2+3=3+3=6
-    # ...
-    # Question: {ops}=?
-    # Answer: 
-
-    def make_cot_demo_line(operands: List[int], answer: int) -> str:
-        # Build the multiline CoT steps as described:
-        # Line 0: a0+a1+...+an=
-        # Line 1: (a0+a1)+a2+...+an=
-        # Line 2: ((a0+a1)+a2)+a3+...+an=
-        # ...
-        # Last line: total (no trailing '=')
-        m = len(operands)
-        if m == 0:
-            return str(answer)
-
-        lines: List[str] = []
-        # first line: full expression
-        full_expr = "+".join(str(x) for x in operands)
-        lines.append(full_expr + "=")
-
-        # intermediate lines
-        for k in range(1, m):
-            if k < m - 1:
-                prefix = str(sum(operands[: k + 1]))
-                rest = "+".join(str(x) for x in operands[k + 1 :])
-                lines.append(prefix + "+" + rest + "=")
-            else:
-                # last line: total sum (no '=')
-                lines.append(str(sum(operands)))
-
-        return "\n".join(lines)
-
-    lines: List[str] = []
-    if mode == "cot":
-        for s in samples:
-            expr = "+".join(str(x) for x in s['operands'])
-            chain = make_cot_demo_line(s['operands'], s['answer'])
-            # Prepend the 'Let's think step by step.' line before the steps
-            lines.append(f"Question: {expr}=?\nAnswer: Let's think step by step.\n{chain}")
-        # For the target, we include the 'Let's think step by step.' prompt to
-        # encourage the model to emit the same multiline CoT sequence.
-        base = "\n".join(lines) + "\nQuestion: {ops}=?\nAnswer: Let's think step by step.\n"
-    else:
-        for s in samples:
-            expr = "+".join(str(x) for x in s['operands'])
-            lines.append(f"Question: {expr}=?\nAnswer: {s['answer']}")
-        base = "\n".join(lines) + "\nQuestion: {ops}=?\nAnswer: "
-
-    return base
-
-
-def build_chat_messages(sample: Dict, shots: List[Dict], mode: str = "direct") -> List[Dict]:
-    # messages: list of {role:..., content:...}
-    msgs = []
-    # Use few-shot as user messages followed by assistant replies
-    for s in shots:
-        user = {"role": "user", "content": f"Compute the sum of these single-digit operands: {s['operands']}"}
-        assistant = {"role": "assistant", "content": str(s['answer'])}
-        msgs.extend([user, assistant])
-
-    # current query
-    if mode == "cot":
-        user_q = {"role": "user", "content": f"Compute the sum of these operands step by step: {sample['operands']}"}
-    else:
-        user_q = {"role": "user", "content": f"Compute the sum of these operands: {sample['operands']}"}
-    msgs.append(user_q)
-    return msgs
+from utils import build_chat_messages, build_few_shot_prompt, read_dataset
 
 
 def extract_answer_from_text(text: str) -> Optional[int]:
@@ -281,8 +185,34 @@ def predict_with_chat(model, tokenizer, messages: List[Dict], max_new_tokens: in
 
 
 def predict_with_chat_batch(model, tokenizer, batch_messages: List[List[Dict]], max_new_tokens: int = 32, temperature: float = 0.0, use_vllm: bool = False, seed: Optional[int] = None) -> List[str]:
-    # Convert each messages list to the same concatenated fallback string and call batch text generator
+    # Prefer tokenizer.apply_chat_template(..., tokenize=False) when available
+    # to produce properly formatted text prompts for chat-style inputs.
     prompts: List[str] = []
+    if tokenizer is not None and hasattr(tokenizer, "apply_chat_template"):
+        for messages in batch_messages:
+            try:
+                # Request a text prompt (tokenize=False). Some tokenizers
+                # return a string, others may return an object; coerce to str.
+                p = tokenizer.apply_chat_template(messages, add_generation_prompt=True, tokenize=False)
+                if isinstance(p, dict):
+                    # if tokenizer returns dict-like, try common keys
+                    if 'text' in p:
+                        p = p['text']
+                    else:
+                        # fallback: stringify
+                        p = str(p)
+                prompts.append(str(p))
+            except Exception:
+                # On any failure, fall back to manual concatenation for this item
+                concat = []
+                for m in messages:
+                    role = m.get('role', 'user')
+                    concat.append(f"{role}: {m.get('content','')}")
+                prompts.append("\n".join(concat) + "\nassistant:")
+
+        return predict_with_model_text_batch(model, tokenizer, prompts, max_new_tokens=max_new_tokens, temperature=temperature, use_vllm=use_vllm, seed=seed)
+
+    # Fallback: no apply_chat_template available — use concatenated prompts
     for messages in batch_messages:
         concat = []
         for m in messages:
@@ -403,7 +333,7 @@ def evaluate(args) -> None:
                     vllm_tensor_parallel = 1
         print(f"Loading vllm LLM from {args.model_path} with max_model_len={vllm_max_model_len}, tensor_parallel_size={vllm_tensor_parallel} ...")
         model = LLM(model=args.model_path, dtype="auto", tensor_parallel_size=vllm_tensor_parallel, max_model_len=vllm_max_model_len)
-        tokenizer = None  # not used in vllm path
+        tokenizer = AutoTokenizer.from_pretrained(args.model_path)
     else:
         print(f"Loading tokenizer and model from {args.model_path} ...")
         tokenizer = AutoTokenizer.from_pretrained(args.model_path)
